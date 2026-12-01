@@ -185,6 +185,7 @@
             <div class="code-block">
                 <code>pip install pygame pillow numpy ttkbootstrap</code>
             </div>
+            <p>Optional: <code>pip install pyserial</code>, only if the Block fMRI run takes its scanner trigger from a serial port.</p>
             
             <h3>Running the Application</h3>
             <p>Once the packages are installed, run the application with:</p>
@@ -282,6 +283,18 @@
                 <li>Choose the display and click <strong>Start Tonic Run</strong>. On the intro screen the <strong>operator presses SPACE</strong>. Trigger pulses are ignored there, so a scanner that is already running can't use up a volume.</li>
                 <li>The "waiting for scanner" screen appears. The first trigger pulse starts the flicker. The log file is written immediately (<code>Run_Status=running</code>) and rewritten when the run ends.</li>
             </ol>
+        </div>
+        <div class="workflow-stage">
+            <h3 class="stage-title">Block fMRI Run</h3>
+            <p>Use <strong>"Run Block fMRI"</strong> for a block-design run acquired during fMRI: an instruction screen during the dummy scans, then alternating blocks of fixation and flashing checkerboard. No master CSV is needed and no ratings are collected. The paradigm and its defaults come from Eric Ichesco's <code>mvast-fmri-task</code> (eAi Solutions).</p>
+            <ol>
+                <li>Enter the Participant ID and scanner/site and check the images. Set the number of cycles (default 5), fixation and checkerboard time per cycle (default 20 s each), brightness, flicker frequency (default 8 Hz) and the instruction screen time (default 10 s; 0 leaves it out). The hint next to the cycles shows the total run time.</li>
+                <li>Check the participant instruction text and its colors (blue background with yellow text, or black with white).</li>
+                <li>Set the trigger key (default <code>5</code>) and use <strong>Test Trigger…</strong> as for the tonic run. If your scanner sends its trigger over a serial port, pick the port; otherwise leave it empty. Tick <strong>Allow manual start</strong> only for testing without a scanner: SPACE on the waiting screen then starts the run.</li>
+                <li>Click <strong>Start Block Run</strong>. On the intro screen the <strong>operator presses SPACE</strong>, then the "waiting for scanner" screen appears.</li>
+                <li>The first trigger starts the run: instruction screen, then the cycles (fixation first, then checkerboard). Each block starts at its planned time measured from the trigger, so a late frame in one block doesn't shift the rest. ESC stops the run.</li>
+            </ol>
+            <p>At a 60 Hz display, 8 Hz is 3.75 frames per half-cycle, so the flicker alternates between 3- and 4-frame intervals (8 Hz on average). 7.5 Hz gives exactly 4 frames.</p>
         </div>
         <hr>
         <h2>3. The Participant's Experience</h2>
@@ -392,6 +405,18 @@
                 <li><code>Pre_Stimulus_Gap_s</code>: Time from the trigger to the first frame.</li>
                 <li>Flip statistics, as in the standard run: <code>N_Flips</code>, the interval median/min/max and the over/under counts, plus <code>Focus_Lost_Events</code>.</li>
                 <li><code>N_Trigger_Pulses_During_Run</code>, then one <code>Scanner_Pulse</code> row per pulse received during the stimulus, so the starting volume can be worked out afterwards.</li>
+            </ul>
+        </div>
+
+        <div class="data-section">
+            <h3>D. Block fMRI Log</h3>
+            <p><strong>Filename:</strong> <span class="filename">block_P[ParticipantID]_[Timestamp].csv</span></p>
+            <p>Run parameters, then one row per screen, then the scanner pulses. All times are seconds relative to the start signal. The file is written when the start signal arrives (<code>Run_Status = running</code>), rewritten at the start of each fixation block, and again at the end.</p>
+            <ul>
+                <li><strong>Header:</strong> <code>App_Version</code>, <code>Run_Type</code> (<code>Block_fMRI</code>), participant, scanner, image files, <code>Brightness</code>, <code>Flicker_Hz</code>, <code>N_Cycles</code>, <code>Fixation_Duration_s</code>, <code>Stimulus_Duration_s</code>, <code>Instruction_Duration_s</code>, <code>Instruction_Colors</code>, <code>Instruction_Text</code>, <code>Planned_Total_Duration_s</code>, <code>Trigger_Key</code>, <code>Trigger_Serial_Port</code>, <code>Manual_Start_Allowed</code>, <code>Start_Source</code> (<code>scanner trigger</code> or <code>manual</code>), <code>Start_Wall_Clock</code>, <code>Run_Status</code>, <code>Cycles_Completed</code>, <code>Timestamp_End_Run</code>, then the same display and image-hash rows as the other logs.</li>
+                <li><strong>Block table</strong> (find it by its header line, <code>Block_Type,Cycle,...</code>): <code>Block_Type</code> is <code>instruction</code>, <code>fixation</code> or <code>checkerboard</code>. <code>Planned_Onset_s</code> is the schedule; <code>Onset_s</code> and <code>Offset_s</code> are measured (the first frame of the block and when it ended), and <code>Actual_Duration_s</code> is their difference. Use <code>Onset_s</code> and <code>Actual_Duration_s</code> of the checkerboard rows for the fMRI design matrix.</li>
+                <li>Checkerboard rows also carry the flip statistics (<code>N_Flips</code>, interval median/min/max, over/under counts). Every row has <code>Focus_Lost_Events</code>.</li>
+                <li><code>N_Trigger_Pulses_During_Run</code>, then one <code>Scanner_Pulse</code> row for every pulse after the one that started the run.</li>
             </ul>
         </div>
 

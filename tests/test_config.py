@@ -35,5 +35,5 @@ def test_settings_file_is_gitignored():
 
 
 def test_run_configs_have_display_fields():
-    for c in (config.RunConfig(), config.TonicRunConfig()):
+    for c in (config.RunConfig(), config.TonicRunConfig(), config.BlockRunConfig()):
         assert c.display_index == 0 and c.display_mismatch_accepted is False

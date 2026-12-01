@@ -350,8 +350,11 @@ def ask_choice(parent, title, heading, body_lines, buttons, default, icon="⚠",
     return choice['v']
 
 # --- Run summary ---
-def show_run_summary(parent, title, result, tonic=False):
-    """Post-run dialog: status, timing QC, focus, display check, files."""
+def show_run_summary(parent, title, result, tonic=False, mode=None):
+    """Post-run dialog: status, timing QC, focus, display check, files.
+    `mode` is 'standard', 'tonic' or 'block' (tonic=True is the older spelling)."""
+    mode = mode or ('tonic' if tonic else 'standard')
+    tonic, block = mode == 'tonic', mode == 'block'
     status = result.get('status', 'error')
     dlg = ttk.Toplevel(parent)
     dlg.title(title); dlg.transient(parent)
@@ -366,6 +369,9 @@ def show_run_summary(parent, title, result, tonic=False):
         fs = result.get('flip_stats', {})
         dur = fs.get('Actual_Stimulus_Duration_s', "")
         summary = f"Stimulus {float(dur):.1f} s · {result.get('n_pulses', 0)} scanner pulses" if dur else "Stimulus did not start"
+    elif block:
+        summary = (f"{result.get('cycles_completed', 0)} of {result.get('cycles_expected', 0)} cycles · "
+                   f"{result.get('n_pulses', 0)} scanner pulses" if result.get('start_source') else "Run did not start")
     else:
         summary = f"{result.get('trials_completed', 0)} of {result.get('trials_expected', 0)} trials · {mins} min {secs} s"
     ttk.Label(head, text=summary, font=("", 13, "bold")).pack(side=LEFT, padx=10)
@@ -391,6 +397,19 @@ def show_run_summary(parent, title, result, tonic=False):
                                   f"{over} over 1.5×, {under} under 0.5×"))
         if result.get('onset_gap_s') is not None:
             checks.append(('ok', f"First frame {result['onset_gap_s'] * 1000:.1f} ms after the scanner trigger"))
+    elif block:
+        if result.get('start_source') == 'manual':
+            checks.append(('warn', "Started manually with SPACE, not by the scanner trigger"))
+        if result.get('onset_gap_s') is not None:
+            checks.append(('ok', f"First screen {result['onset_gap_s'] * 1000:.1f} ms after the start signal"))
+        flagged = result.get('flagged_blocks', [])
+        done = result.get('cycles_completed', 0)
+        if done:
+            n_ok = done - sum(1 for f in flagged if f['cycle'] <= done)
+            checks.append(('ok' if not flagged else 'warn', f"{n_ok} of {done} checkerboard blocks had no stalls or catch-up flips"))
+        for f in flagged:
+            checks.append(('warn', f"Cycle {f['cycle']}: max interval {f['max_ms']} ms, min {f['min_ms']} ms "
+                                   f"({f['over']} over 1.5×, {f['under']} under 0.5×)"))
     else:
         flagged = result.get('flagged_trials', [])
         done = result.get('trials_completed', 0)
@@ -406,7 +425,7 @@ def show_run_summary(parent, title, result, tonic=False):
     if dc: checks.append(('ok' if dc.startswith("OK") else 'warn', f"Display_Check: {dc}"))
     qc_list.set(checks)
 
-    if not tonic and result.get('avg_discomfort') is not None:
+    if mode == 'standard' and result.get('avg_discomfort') is not None:
         r = ttk.Labelframe(body, text="Ratings"); r.pack(fill=X, pady=(0, 10))
         ttk.Label(r, text=f"Avg. unpleasantness {result['avg_discomfort']:.1f}      Avg. brightness {result['avg_brightness']:.1f}",
                   font=("", 10), padding=(5, 4)).pack(anchor="w")

@@ -162,6 +162,75 @@ def test_tonic_window(app, tmp_path, monkeypatch):
     tw.window.destroy()
 
 
+def test_block_window(app, tmp_path, monkeypatch):
+    bw = gui.BlockRunnerWindow(app.root, app); bw.window.geometry("+5000+5000")
+    monkeypatch.setattr(bw.display_picker, "selected", lambda: {'index': 0, 'name': '', 'size': (1600, 1200), 'refresh_hz': 60, 'bounds': None})
+    bw.refresh_preflight()
+    assert "3.75" in bw.hz_hint.cget("text")                      # 8 Hz default isn't a whole number of 60 Hz frames
+    assert "210 s" in bw.num_hints['n_cycles'].cget("text")       # 10 + 5 x (20 + 20)
+    assert "flashing checker pattern" in bw.get_instruction_text()
+    started = []
+    monkeypatch.setattr(gui, "execute_block_run", lambda c: started.append(c) or {'status': 'completed'})
+    monkeypatch.setattr(gui, "show_run_summary", lambda *a, **k: started.append(k))
+    bw.participant_id_var.set("B01"); bw.log_dir_participant_var.set(str(tmp_path))
+    bw.num_vars['n_cycles'].set(0); bw.start()
+    assert started == [] and "Number of Cycles" in app.msgs[-1][2]
+    bw.num_vars['n_cycles'].set(2.5); bw.start()
+    assert started == [] and "whole number" in app.msgs[-1][2]
+    bw.num_vars['n_cycles'].set(3); bw.trigger_key_var.set("55"); bw.start()
+    assert started == [] and "single character" in app.msgs[-1][2]
+    bw.trigger_key_var.set("t"); bw.set_instruction_text("  "); bw.start()
+    assert started == [] and "instruction text" in app.msgs[-1][2]
+    monkeypatch.setattr(gui, "list_serial_ports", lambda: None)
+    bw.set_instruction_text("Line one\n\nLine two"); bw.serial_port_var.set("COM3"); bw.refresh_preflight(); bw.start()
+    assert started == [] and "pyserial" in app.msgs[-1][2]
+    monkeypatch.setattr(gui, "list_serial_ports", lambda: ["COM3"])
+    assert bw.extra_checks(None) == [('ok', "Serial trigger port COM3 found")]
+    bw.serial_port_var.set("COM9"); assert bw.extra_checks(None)[0][0] == 'warn'
+    bw.serial_port_var.set(""); bw.manual_start_var.set(True); bw.start()
+    c = started[0]
+    assert (c.n_cycles, c.hz, c.trigger_key, c.serial_port, c.allow_manual_start) == (3, 8.0, "t", "", True)
+    assert c.instruction_text == "Line one\n\nLine two" and c.total_duration == 130.0
+    assert started[1]['mode'] == 'block'
+    bw.window.destroy()
+    again = gui.BlockRunnerWindow(app.root, app); again.window.geometry("+5000+5000")   # settings were remembered
+    assert again.num_vars['n_cycles'].get() == 3 and again.get_instruction_text() == "Line one\n\nLine two"
+    again.window.destroy()
+
+
+def test_block_instruction_box_return_adds_a_line_without_starting(app, monkeypatch):
+    bw = gui.BlockRunnerWindow(app.root, app); bw.window.geometry("+5000+5000")
+    started = []
+    monkeypatch.setattr(bw, "start", lambda: started.append(1))
+    bw.window.bind("<Return>", lambda e: bw.start())
+    bw.set_instruction_text("a"); bw.instruction_box.focus_force(); bw.window.update()
+    bw.instruction_box.event_generate("<Return>", when="now")
+    assert started == [] and bw.instruction_box.get("1.0", "end").count("\n") == 2
+    bw.window.destroy()
+
+
+def test_block_run_summary_dialog(app, tmp_path):
+    res = {'status': 'completed', 'cycles_completed': 5, 'cycles_expected': 5, 'n_pulses': 105, 'start_source': 'manual',
+           'onset_gap_s': 0.004, 'elapsed_s': 215, 'display_info': {'vsync': True, 'refresh_hz_measured': 60.0},
+           'display_check': 'OK 1600x1200', 'focus_events': 0, 'files': [],
+           'flagged_blocks': [{'cycle': 2, 'max_ms': '183.4', 'min_ms': '62.5', 'over': 1, 'under': 0}]}
+    texts = []
+    def close():
+        for w in app.root.winfo_children():
+            if isinstance(w, gui.ttk.Toplevel) and w.title() == "Block Summary":
+                def walk(x):
+                    for c in x.winfo_children():
+                        try: texts.append(str(c.cget("text")))
+                        except Exception: pass
+                        walk(c)
+                walk(w); w.destroy()
+    app.root.after(200, close)
+    gui.show_run_summary(app.root, "Block Summary", res, mode='block')
+    joined = " | ".join(texts)
+    for s in ("5 of 5 cycles", "105 scanner pulses", "Started manually", "4.0 ms after the start signal", "4 of 5 checkerboard blocks", "Cycle 2"):
+        assert s in joined, s
+
+
 def test_trigger_test_counts_keys_and_tr(app, monkeypatch):
     tw = gui.TonicRunnerWindow(app.root, app); tw.window.geometry("+5000+5000")
     timers = []

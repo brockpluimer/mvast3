@@ -20,14 +20,18 @@ from config import (
     DEFAULT_CHECKERBOARD_HZ, DEFAULT_RANDOMIZED_BLOCKS_COUNT,
     DEFAULT_TONIC_DURATION, DEFAULT_TONIC_BRIGHTNESS, DEFAULT_TONIC_HZ,
     DEFAULT_TRIGGER_KEY, DEFAULT_TONIC_SHOW_FIXATION,
+    DEFAULT_BLOCK_CYCLES, DEFAULT_BLOCK_FIXATION_DURATION, DEFAULT_BLOCK_STIMULUS_DURATION,
+    DEFAULT_BLOCK_HZ, DEFAULT_BLOCK_BRIGHTNESS, DEFAULT_BLOCK_INSTRUCTION_DURATION,
+    DEFAULT_BLOCK_INSTRUCTION_TEXT, DEFAULT_BLOCK_INSTRUCTION_COLORS, INSTRUCTION_COLOR_SCHEMES,
+    DEFAULT_BLOCK_ALLOW_MANUAL_START,
     BRIGHTNESS_LEVELS_BASE, RAMP_UP_TRIALS_COUNT, TRIALS_PER_BLOCK,
     EXPECTED_DISPLAY_SIZE, CANONICAL_IMAGE1, CANONICAL_IMAGE2,
     CANONICAL_ORDER_SEED, BRIGHT_THRESHOLD,
-    resource_path, RunConfig, TonicRunConfig,
+    resource_path, RunConfig, TonicRunConfig, BlockRunConfig,
 )
 from data import build_randomized_schedule, count_runs_using_master
-from runner import execute_experiment_run, execute_tonic_run
-from stimulus import describe_display, frames_per_half_cycle
+from runner import execute_experiment_run, execute_tonic_run, execute_block_run
+from stimulus import describe_display, frames_per_half_cycle, list_serial_ports
 from gui_widgets import (
     HINT_FONT, ScrollFrame, ImageRow, DisplayPicker, PreflightPanel,
     load_settings, save_settings, load_master_csv, estimate_minutes, short_hash,
@@ -87,13 +91,16 @@ class MVAST3Application:
             centering_frame.pack(anchor=CENTER)
 
             setup_card = self.create_action_card(centering_frame, "Generate Experiment Setup", "Create experiment parameters\nand trial sequences", "#34a853", self.open_setup_generator)
-            setup_card.pack(side=LEFT, padx=30, pady=20, fill=Y)
+            setup_card.pack(side=LEFT, padx=14, pady=20, fill=Y)
 
             run_card = self.create_action_card(centering_frame, "Run Experiment", "Execute visual stimulus testing\nwith a participant", "#ea4335", self.open_experiment_runner)
-            run_card.pack(side=LEFT, padx=30, pady=20, fill=Y)
+            run_card.pack(side=LEFT, padx=14, pady=20, fill=Y)
 
             tonic_card = self.create_action_card(centering_frame, "Run Tonic fMRI", "Continuous constant-brightness run\nsynced to the MRI scanner trigger", "#a142f4", self.open_tonic_runner)
-            tonic_card.pack(side=LEFT, padx=30, pady=20, fill=Y)
+            tonic_card.pack(side=LEFT, padx=14, pady=20, fill=Y)
+
+            block_card = self.create_action_card(centering_frame, "Run Block fMRI", "Alternating fixation / checkerboard\nblocks started by the scanner trigger", "#f29900", self.open_block_runner)
+            block_card.pack(side=LEFT, padx=14, pady=20, fill=Y)
 
             # Spacer to push the footer down
             ttk.Frame(main_frame).pack(side=TOP, fill=BOTH, expand=YES)
@@ -256,6 +263,24 @@ RUN TONIC fMRI (concurrent MRI acquisition):
     *   Trigger time, the measured first frame (onset), offset, and every
         scanner pulse during the run are logged for fMRI alignment.
     *   Press ESC to abort at any time.
+
+RUN BLOCK fMRI (block design, concurrent MRI acquisition):
+    *   Alternating blocks: fixation, then a flashing checkerboard, repeated
+        for a set number of cycles (default 5 x 20 s + 20 s at 8 Hz), with no
+        button responses. Paradigm from Eric Ichesco's mvast-fmri-task.
+    *   No setup CSV is needed. Enter a 'Participant ID' and check the block
+        parameters and the participant instruction text.
+    *   Click "Start Block Run". On the intro screen the OPERATOR presses
+        SPACE, then the run waits for the scanner trigger (keystroke, or a
+        byte on a serial port if you set one).
+    *   On the trigger the instruction screen is shown for the instruction
+        time (default 10 s, to cover dummy scans; 0 skips it), then the
+        cycles run. Every block boundary is timed from the trigger.
+    *   "Allow manual start" lets SPACE start the run from the waiting
+        screen, for testing without a scanner.
+    *   The log (block_P<ID>_<time>.csv) has one row per screen with its
+        onset and offset relative to the trigger, plus every scanner pulse.
+    *   Press ESC to abort at any time.
         """
         self._show_help_dialog(help_text)
 
@@ -314,6 +339,7 @@ RUN TONIC fMRI (concurrent MRI acquisition):
     def open_setup_generator(self): SetupGeneratorWindow(self.root, self)
     def open_experiment_runner(self): ExperimentRunnerWindow(self.root, self)
     def open_tonic_runner(self): TonicRunnerWindow(self.root, self)
+    def open_block_runner(self): BlockRunnerWindow(self.root, self)
     def run(self): self.root.mainloop()
 
 # --- Setup Generator Window ---
@@ -1207,14 +1233,14 @@ class _RunWindowBase:
             values.update(self.current_settings())
         save_settings(self.SETTINGS_SECTION, values)
 
-    def run_and_summarize(self, run_fn, config, title, tonic=False):
+    def run_and_summarize(self, run_fn, config, title, tonic=False, mode=None):
         self.remember()
         self.window.withdraw()
         try:
             result = run_fn(config)
         finally:
             self.window.deiconify()
-        show_run_summary(self.window, title, result, tonic=tonic)
+        show_run_summary(self.window, title, result, tonic=tonic, mode=mode)
         self.refresh_preflight()
 
 # --- Experiment Runner Window ---
@@ -1292,17 +1318,13 @@ class ExperimentRunnerWindow(_RunWindowBase):
         if not self.confirm_display(c): return
         self.run_and_summarize(execute_experiment_run, c, f"Run Summary - {c.participant_id}")
 
-# --- Tonic fMRI Runner Window ---
-class TonicRunnerWindow(_RunWindowBase):
-    """Runner for the tonic M-VAST + fMRI paradigm: a single continuous,
-    constant-brightness flickering run started by the scanner trigger. No
-    randomization schedule / master CSV and no button responses are used."""
-    TITLE = "M-VAST 3 - Run Tonic fMRI"
-    SETTINGS_SECTION = "tonic"
-    START_LABEL = "Start Tonic Run"
+# --- Shared base for the scanner-triggered run windows ---
+class _ScannerRunWindow(_RunWindowBase):
+    """Pieces shared by the tonic and block fMRI windows: the scanner/site
+    row, the trigger key with Test Trigger, and the flicker-rate hint."""
+    TRIGGER_HINT = ""
 
     def __init__(self, parent, app):
-        self.config = TonicRunConfig()
         self._listen_job = None
         super().__init__(parent, app)
         self.part_id_entry.focus()
@@ -1317,38 +1339,16 @@ class TonicRunnerWindow(_RunWindowBase):
                          font=("", 10)).grid(row=2, column=1, padx=5, pady=5, sticky="ew")
         self.build_participant_frame(body, scanner_row)
 
-    def build_middle_sections(self, body):
-        s = self.settings
-        self.brightness_var = tk.DoubleVar(value=s.get('brightness', DEFAULT_TONIC_BRIGHTNESS))
-        self.hz_var = tk.DoubleVar(value=s.get('hz', DEFAULT_TONIC_HZ))
-        self.duration_var = tk.DoubleVar(value=s.get('duration', DEFAULT_TONIC_DURATION))
-        self.trigger_key_var = tk.StringVar(value=s.get('trigger_key', DEFAULT_TRIGGER_KEY))
-        self.show_fixation_var = tk.BooleanVar(value=s.get('show_fixation', DEFAULT_TONIC_SHOW_FIXATION))
-
-        param_frame = ttk.Labelframe(body, text="Tonic Run Parameters")
-        param_frame.pack(fill=X, pady=(0, 10))
-        param_frame.columnconfigure(2, weight=1)
-        ttk.Label(param_frame, text="Constant Brightness (0.1–1.0):", font=("", 10)).grid(row=0, column=0, padx=5, pady=6, sticky="w")
-        ttk.Spinbox(param_frame, from_=0.1, to=1.0, increment=0.1, textvariable=self.brightness_var, width=10, format="%.1f", font=("", 10)).grid(row=0, column=1, padx=5, pady=6, sticky="w")
-        ttk.Label(param_frame, text="(1.0 = full image brightness)", font=HINT_FONT, foreground="gray").grid(row=0, column=2, padx=5, pady=6, sticky="w")
-
-        ttk.Label(param_frame, text="Flicker Frequency (Hz):", font=("", 10)).grid(row=1, column=0, padx=5, pady=6, sticky="w")
-        ttk.Spinbox(param_frame, from_=0.0, to=60.0, increment=0.5, textvariable=self.hz_var, width=10, format="%.1f", font=("", 10)).grid(row=1, column=1, padx=5, pady=6, sticky="w")
+    def build_hz_row(self, param_frame, row, default_hz):
+        self.hz_var = tk.DoubleVar(value=self.settings.get('hz', default_hz))
+        ttk.Label(param_frame, text="Flicker Frequency (Hz):", font=("", 10)).grid(row=row, column=0, padx=5, pady=6, sticky="w")
+        ttk.Spinbox(param_frame, from_=0.0, to=60.0, increment=0.5, textvariable=self.hz_var, width=10, format="%.1f", font=("", 10)).grid(row=row, column=1, padx=5, pady=6, sticky="w")
         self.hz_hint = ttk.Label(param_frame, text="", font=HINT_FONT, foreground="gray")
-        self.hz_hint.grid(row=1, column=2, padx=5, pady=6, sticky="w")
+        self.hz_hint.grid(row=row, column=2, padx=5, pady=6, sticky="w")
         self.hz_var.trace_add("write", lambda *a: self.schedule_preflight())
 
-        ttk.Label(param_frame, text="Duration (seconds):", font=("", 10)).grid(row=2, column=0, padx=5, pady=6, sticky="w")
-        ttk.Spinbox(param_frame, from_=5.0, to=1800.0, increment=5.0, textvariable=self.duration_var, width=10, format="%.1f", font=("", 10)).grid(row=2, column=1, padx=5, pady=6, sticky="w")
-        self.duration_hint = ttk.Label(param_frame, text="", font=HINT_FONT, foreground="gray")
-        self.duration_hint.grid(row=2, column=2, padx=5, pady=6, sticky="w")
-        self.duration_var.trace_add("write", lambda *a: self._update_duration_hint())
-        self._update_duration_hint()
-
-        ttk.Checkbutton(param_frame, text="Draw fixation cross (+)", variable=self.show_fixation_var
-                        ).grid(row=3, column=0, columnspan=2, padx=5, pady=6, sticky="w")
-        ttk.Label(param_frame, text="(leave off for image sets that already contain a cross, e.g. acheck_by)", font=HINT_FONT, foreground="gray").grid(row=3, column=2, padx=5, pady=6, sticky="w")
-
+    def build_trigger_frame(self, body):
+        self.trigger_key_var = tk.StringVar(value=self.settings.get('trigger_key', DEFAULT_TRIGGER_KEY))
         trig_frame = ttk.Labelframe(body, text="Scanner Trigger")
         trig_frame.pack(fill=X, pady=(0, 10))
         trig_frame.columnconfigure(3, weight=1)
@@ -1358,16 +1358,9 @@ class TonicRunnerWindow(_RunWindowBase):
         self.test_btn.grid(row=0, column=2, padx=5, pady=6)
         self.trigger_result = ttk.Label(trig_frame, text="", font=("", 10))
         self.trigger_result.grid(row=0, column=3, padx=5, pady=6, sticky="w")
-        ttk.Label(trig_frame, text="Test Trigger listens for 10 s: start a scan (or press the key) to confirm the keystroke reaches this computer.\n"
-                                   "During the run every pulse is logged as a Scanner_Pulse row. The intro screen continues only on SPACE.",
-                  font=HINT_FONT, foreground="gray", justify="left").grid(row=1, column=1, columnspan=3, padx=5, pady=(0, 6), sticky="w")
-
-    def _update_duration_hint(self):
-        try:
-            secs = float(self.duration_var.get())
-            self.duration_hint.config(text=f"(≈ {secs / 60.0:.1f} min)")
-        except (tk.TclError, ValueError):
-            self.duration_hint.config(text="")
+        ttk.Label(trig_frame, text=self.TRIGGER_HINT, font=HINT_FONT, foreground="gray", justify="left"
+                  ).grid(row=1, column=1, columnspan=3, padx=5, pady=(0, 6), sticky="w")
+        return trig_frame
 
     def flicker_rates(self):
         try: return [float(self.hz_var.get())]
@@ -1386,14 +1379,6 @@ class TonicRunnerWindow(_RunWindowBase):
             self.hz_hint.configure(text=f"✓ {round(fph)} frames per half-cycle at {display['refresh_hz']} Hz", bootstyle="success")
         else:
             self.hz_hint.configure(text=f"! {fph:.2f} frames per half-cycle at {display['refresh_hz']} Hz (not a whole number)", bootstyle="warning")
-
-    def current_settings(self):
-        out = {'scanner': self.scanner_var.get(), 'trigger_key': self.trigger_key_var.get(),
-               'show_fixation': bool(self.show_fixation_var.get())}
-        for k, var in (('brightness', self.brightness_var), ('hz', self.hz_var), ('duration', self.duration_var)):
-            try: out[k] = float(var.get())
-            except (tk.TclError, ValueError): pass
-        return out
 
     def test_trigger(self, seconds=10):
         """Listen for the trigger keystroke for `seconds` and report the count
@@ -1424,6 +1409,69 @@ class TonicRunnerWindow(_RunWindowBase):
         self.trigger_result.configure(text=f"Listening for '{key}' for {seconds} s…", bootstyle="info")
         self._listen_job = self.window.after(seconds * 1000, finish)
 
+    def stop_trigger_test(self):
+        if self._listen_job:
+            self.window.after_cancel(self._listen_job); self._listen_job = None; self.window.unbind("<KeyPress>")
+            self.test_btn.configure(state="normal")
+
+# --- Tonic fMRI Runner Window ---
+class TonicRunnerWindow(_ScannerRunWindow):
+    """Runner for the tonic M-VAST + fMRI paradigm: a single continuous,
+    constant-brightness flickering run started by the scanner trigger. No
+    randomization schedule / master CSV and no button responses are used."""
+    TITLE = "M-VAST 3 - Run Tonic fMRI"
+    SETTINGS_SECTION = "tonic"
+    START_LABEL = "Start Tonic Run"
+    TRIGGER_HINT = ("Test Trigger listens for 10 s: start a scan (or press the key) to confirm the keystroke reaches this computer.\n"
+                    "During the run every pulse is logged as a Scanner_Pulse row. The intro screen continues only on SPACE.")
+
+    def __init__(self, parent, app):
+        self.config = TonicRunConfig()
+        super().__init__(parent, app)
+
+    def build_middle_sections(self, body):
+        s = self.settings
+        self.brightness_var = tk.DoubleVar(value=s.get('brightness', DEFAULT_TONIC_BRIGHTNESS))
+        self.duration_var = tk.DoubleVar(value=s.get('duration', DEFAULT_TONIC_DURATION))
+        self.show_fixation_var = tk.BooleanVar(value=s.get('show_fixation', DEFAULT_TONIC_SHOW_FIXATION))
+
+        param_frame = ttk.Labelframe(body, text="Tonic Run Parameters")
+        param_frame.pack(fill=X, pady=(0, 10))
+        param_frame.columnconfigure(2, weight=1)
+        ttk.Label(param_frame, text="Constant Brightness (0.1–1.0):", font=("", 10)).grid(row=0, column=0, padx=5, pady=6, sticky="w")
+        ttk.Spinbox(param_frame, from_=0.1, to=1.0, increment=0.1, textvariable=self.brightness_var, width=10, format="%.1f", font=("", 10)).grid(row=0, column=1, padx=5, pady=6, sticky="w")
+        ttk.Label(param_frame, text="(1.0 = full image brightness)", font=HINT_FONT, foreground="gray").grid(row=0, column=2, padx=5, pady=6, sticky="w")
+
+        self.build_hz_row(param_frame, 1, DEFAULT_TONIC_HZ)
+
+        ttk.Label(param_frame, text="Duration (seconds):", font=("", 10)).grid(row=2, column=0, padx=5, pady=6, sticky="w")
+        ttk.Spinbox(param_frame, from_=5.0, to=1800.0, increment=5.0, textvariable=self.duration_var, width=10, format="%.1f", font=("", 10)).grid(row=2, column=1, padx=5, pady=6, sticky="w")
+        self.duration_hint = ttk.Label(param_frame, text="", font=HINT_FONT, foreground="gray")
+        self.duration_hint.grid(row=2, column=2, padx=5, pady=6, sticky="w")
+        self.duration_var.trace_add("write", lambda *a: self._update_duration_hint())
+        self._update_duration_hint()
+
+        ttk.Checkbutton(param_frame, text="Draw fixation cross (+)", variable=self.show_fixation_var
+                        ).grid(row=3, column=0, columnspan=2, padx=5, pady=6, sticky="w")
+        ttk.Label(param_frame, text="(leave off for image sets that already contain a cross, e.g. acheck_by)", font=HINT_FONT, foreground="gray").grid(row=3, column=2, padx=5, pady=6, sticky="w")
+
+        self.build_trigger_frame(body)
+
+    def _update_duration_hint(self):
+        try:
+            secs = float(self.duration_var.get())
+            self.duration_hint.config(text=f"(≈ {secs / 60.0:.1f} min)")
+        except (tk.TclError, ValueError):
+            self.duration_hint.config(text="")
+
+    def current_settings(self):
+        out = {'scanner': self.scanner_var.get(), 'trigger_key': self.trigger_key_var.get(),
+               'show_fixation': bool(self.show_fixation_var.get())}
+        for k, var in (('brightness', self.brightness_var), ('hz', self.hz_var), ('duration', self.duration_var)):
+            try: out[k] = float(var.get())
+            except (tk.TclError, ValueError): pass
+        return out
+
     def start(self):
         c = self.config
         c.scanner = self.scanner_var.get().strip()
@@ -1448,7 +1496,145 @@ class TonicRunnerWindow(_RunWindowBase):
            not messagebox.askyesno("Warning", "Images are the same (no flicker will be visible). Continue?", parent=self.window):
             return
         if not self.confirm_display(c): return
-        if self._listen_job:
-            self.window.after_cancel(self._listen_job); self._listen_job = None; self.window.unbind("<KeyPress>")
-            self.test_btn.configure(state="normal")
+        self.stop_trigger_test()
         self.run_and_summarize(execute_tonic_run, c, f"Tonic Run Summary - {c.participant_id}", tonic=True)
+
+# --- Block fMRI Runner Window ---
+class BlockRunnerWindow(_ScannerRunWindow):
+    """Runner for the block-design M-VAST + fMRI paradigm: an instruction
+    screen during the dummy scans, then cycles of fixation followed by a
+    flickering checkerboard, all timed from the scanner trigger. Paradigm from
+    Eric Ichesco's mvast-fmri-task (eAi Solutions)."""
+    TITLE = "M-VAST 3 - Run Block fMRI"
+    SETTINGS_SECTION = "block"
+    START_LABEL = "Start Block Run"
+    TRIGGER_HINT = ("Test Trigger listens for 10 s for the keystroke (it does not read the serial port).\n"
+                    "The first trigger after the operator's SPACE starts the run; every later pulse is logged as a Scanner_Pulse row.")
+    # (label, settings key, default, from, to, increment, format)
+    NUMBER_ROWS = [
+        ("Number of Cycles:", 'n_cycles', DEFAULT_BLOCK_CYCLES, 1, 50, 1, "%.0f"),
+        ("Fixation per Cycle (seconds):", 'fixation_duration', DEFAULT_BLOCK_FIXATION_DURATION, 0.0, 300.0, 1.0, "%.1f"),
+        ("Checkerboard per Cycle (seconds):", 'stimulus_duration', DEFAULT_BLOCK_STIMULUS_DURATION, 1.0, 300.0, 1.0, "%.1f"),
+        ("Brightness (0.1–1.0):", 'brightness', DEFAULT_BLOCK_BRIGHTNESS, 0.1, 1.0, 0.1, "%.1f"),
+        ("Instruction Screen (seconds):", 'instruction_duration', DEFAULT_BLOCK_INSTRUCTION_DURATION, 0.0, 120.0, 1.0, "%.1f"),
+    ]
+
+    def __init__(self, parent, app):
+        self.config = BlockRunConfig()
+        super().__init__(parent, app)
+
+    def build_middle_sections(self, body):
+        s = self.settings
+        param_frame = ttk.Labelframe(body, text="Block Run Parameters")
+        param_frame.pack(fill=X, pady=(0, 10))
+        param_frame.columnconfigure(2, weight=1)
+        self.num_vars, self.num_hints = {}, {}
+        for row, (label, key, default, lo, hi, inc, fmt) in enumerate(self.NUMBER_ROWS):
+            var = self.num_vars[key] = tk.DoubleVar(value=s.get(key, default))
+            ttk.Label(param_frame, text=label, font=("", 10)).grid(row=row, column=0, padx=5, pady=6, sticky="w")
+            ttk.Spinbox(param_frame, from_=lo, to=hi, increment=inc, textvariable=var, width=10, format=fmt, font=("", 10)).grid(row=row, column=1, padx=5, pady=6, sticky="w")
+            hint = self.num_hints[key] = ttk.Label(param_frame, text="", font=HINT_FONT, foreground="gray")
+            hint.grid(row=row, column=2, padx=5, pady=6, sticky="w")
+            var.trace_add("write", lambda *a: self._update_total_hint())
+        self.num_hints['brightness'].config(text="(1.0 = full image brightness)")
+        self.num_hints['instruction_duration'].config(text="(shown from the trigger, to cover dummy scans; 0 = none)")
+        self.build_hz_row(param_frame, len(self.NUMBER_ROWS), DEFAULT_BLOCK_HZ)
+        self._update_total_hint()
+
+        instr_frame = ttk.Labelframe(body, text="Participant Instruction Screen")
+        instr_frame.pack(fill=X, pady=(0, 10))
+        instr_frame.columnconfigure(1, weight=1)
+        ttk.Label(instr_frame, text="Colors:", font=("", 10)).grid(row=0, column=0, padx=5, pady=6, sticky="w")
+        self.colors_var = tk.StringVar(value=s.get('instruction_colors', DEFAULT_BLOCK_INSTRUCTION_COLORS))
+        if self.colors_var.get() not in INSTRUCTION_COLOR_SCHEMES: self.colors_var.set(DEFAULT_BLOCK_INSTRUCTION_COLORS)
+        ttk.Combobox(instr_frame, textvariable=self.colors_var, values=list(INSTRUCTION_COLOR_SCHEMES), state="readonly",
+                     width=16, font=("", 10)).grid(row=0, column=1, padx=5, pady=6, sticky="w")
+        ttk.Button(instr_frame, text="Reset Text", command=lambda: self.set_instruction_text(DEFAULT_BLOCK_INSTRUCTION_TEXT),
+                   style='outline.TButton').grid(row=0, column=2, padx=5, pady=6)
+        ttk.Label(instr_frame, text="Text:", font=("", 10)).grid(row=1, column=0, padx=5, pady=6, sticky="nw")
+        self.instruction_box = tk.Text(instr_frame, height=7, width=60, wrap="word", font=("", 10))
+        self.instruction_box.grid(row=1, column=1, columnspan=2, padx=5, pady=(0, 6), sticky="ew")
+        # Return adds a line here instead of starting the run
+        self.instruction_box.bind("<Return>", lambda e: (self.instruction_box.insert("insert", "\n"), "break")[1])
+        self.set_instruction_text(s.get('instruction_text') or DEFAULT_BLOCK_INSTRUCTION_TEXT)
+
+        trig_frame = self.build_trigger_frame(body)
+        ttk.Label(trig_frame, text="Serial Port:", font=("", 10)).grid(row=2, column=0, padx=5, pady=6, sticky="w")
+        self.serial_port_var = tk.StringVar(value=s.get('serial_port', ""))
+        ttk.Combobox(trig_frame, textvariable=self.serial_port_var, values=[""] + (list_serial_ports() or []),
+                     width=18, font=("", 10)).grid(row=2, column=1, columnspan=2, padx=5, pady=6, sticky="w")
+        ttk.Label(trig_frame, text="(leave empty when the trigger arrives as a keystroke; needs pyserial)",
+                  font=HINT_FONT, foreground="gray").grid(row=2, column=3, padx=5, pady=6, sticky="w")
+        self.serial_port_var.trace_add("write", lambda *a: self.schedule_preflight())
+        self.manual_start_var = tk.BooleanVar(value=s.get('allow_manual_start', DEFAULT_BLOCK_ALLOW_MANUAL_START))
+        ttk.Checkbutton(trig_frame, text="Allow manual start (SPACE on the waiting screen), for testing without a scanner",
+                        variable=self.manual_start_var).grid(row=3, column=0, columnspan=4, padx=5, pady=6, sticky="w")
+
+    def set_instruction_text(self, text):
+        self.instruction_box.delete("1.0", "end"); self.instruction_box.insert("1.0", text)
+
+    def get_instruction_text(self):
+        return self.instruction_box.get("1.0", "end").strip()
+
+    def read_numbers(self):
+        """The numeric parameters as floats, or None if any isn't a number."""
+        try: return {k: float(v.get()) for k, v in self.num_vars.items()}
+        except (tk.TclError, ValueError): return None
+
+    def _update_total_hint(self):
+        n = self.read_numbers()
+        if not n: self.num_hints['n_cycles'].config(text=""); return
+        total = n['instruction_duration'] + n['n_cycles'] * (n['fixation_duration'] + n['stimulus_duration'])
+        self.num_hints['n_cycles'].config(text=f"(total run {total:.0f} s ≈ {total / 60.0:.1f} min, incl. instruction screen)")
+
+    def extra_checks(self, display):
+        port = self.serial_port_var.get().strip()
+        if not port: return []
+        ports = list_serial_ports()
+        if ports is None: return [('bad', "Serial trigger port is set but pyserial is not installed")]
+        if port not in ports: return [('warn', f"Serial port {port} not found on this computer")]
+        return [('ok', f"Serial trigger port {port} found")]
+
+    def current_settings(self):
+        out = {'scanner': self.scanner_var.get(), 'trigger_key': self.trigger_key_var.get(),
+               'instruction_colors': self.colors_var.get(), 'instruction_text': self.get_instruction_text(),
+               'serial_port': self.serial_port_var.get().strip(),
+               'allow_manual_start': bool(self.manual_start_var.get())}
+        out.update(self.read_numbers() or {})
+        try: out['hz'] = float(self.hz_var.get())
+        except (tk.TclError, ValueError): pass
+        return out
+
+    def start(self):
+        c = self.config
+        c.scanner = self.scanner_var.get().strip()
+        c.trigger_key = self.trigger_key_var.get().strip()
+        c.serial_port = self.serial_port_var.get().strip()
+        c.allow_manual_start = bool(self.manual_start_var.get())
+        c.instruction_colors = self.colors_var.get()
+        c.instruction_text = self.get_instruction_text()
+        if not self.validate_common(c): return
+        def bad(msg): messagebox.showerror("Input Error", msg, parent=self.window)
+        n = self.read_numbers()
+        try: c.hz = float(self.hz_var.get())
+        except (tk.TclError, ValueError): n = None
+        if not n: return bad("Cycles, durations, brightness and frequency must be numbers.")
+        for label, key, _, lo, hi, _, _ in self.NUMBER_ROWS:
+            if not (lo <= n[key] <= hi):
+                return bad(f"{label.rstrip(':')} must be between {lo:g} and {hi:g}.")
+        if n['n_cycles'] != int(n['n_cycles']): return bad("Number of cycles must be a whole number.")
+        c.n_cycles = int(n['n_cycles'])
+        c.fixation_duration, c.stimulus_duration = n['fixation_duration'], n['stimulus_duration']
+        c.brightness, c.instruction_duration = n['brightness'], n['instruction_duration']
+        if not (0.0 <= c.hz <= 60.0): return bad("Flicker frequency must be between 0 and 60 Hz.")
+        if len(c.trigger_key) != 1: return bad("Trigger key must be a single character (e.g., 5 or t).")
+        if c.instruction_duration > 0 and not c.instruction_text:
+            return bad("Enter the instruction text, or set the instruction screen time to 0.")
+        if c.serial_port and list_serial_ports() is None:
+            return bad("A serial trigger port is set but pyserial is not installed.\n\npython -m pip install pyserial")
+        if c.image1_path == c.image2_path and c.hz > 0 and \
+           not messagebox.askyesno("Warning", "Images are the same (no flicker will be visible). Continue?", parent=self.window):
+            return
+        if not self.confirm_display(c): return
+        self.stop_trigger_test()
+        self.run_and_summarize(execute_block_run, c, f"Block Run Summary - {c.participant_id}", mode='block')

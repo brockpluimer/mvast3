@@ -15,7 +15,7 @@ def resource_path(relative_path):
     return os.path.join(base_path, relative_path)
     
 # --- Application Constants ---
-APP_VERSION = "v2.0_2026_10_23"
+APP_VERSION = "v2.1_2026_12_01"
 
 DEFAULT_LOG_DIR_BASE_NAME = "experiment_data" 
 DEFAULT_LOG_DIR_PARTICIPANT_NAME = "participant_runs" 
@@ -49,6 +49,32 @@ DEFAULT_TONIC_BRIGHTNESS = 1.0        # constant brightness (1.0 = full)
 DEFAULT_TONIC_HZ = DEFAULT_CHECKERBOARD_HZ
 DEFAULT_TRIGGER_KEY = "5"             # scanner TTL pulse is delivered as this keystroke
 DEFAULT_TONIC_SHOW_FIXATION = False   # the acheck_by images already contain a cross; only needed for sets that don't
+
+# --- Block-design fMRI run defaults ---
+# Alternating fixation / flickering-checkerboard blocks started by the scanner
+# trigger, after an instruction screen shown during the dummy scans. Paradigm
+# and default values from Eric Ichesco's mvast-fmri-task (eAi Solutions,
+# https://github.com/eAi-solutions/mvast-fmri-task), itself adapted from M-VAST 3.
+DEFAULT_BLOCK_CYCLES = 5
+DEFAULT_BLOCK_FIXATION_DURATION = 20.0     # seconds of fixation per cycle
+DEFAULT_BLOCK_STIMULUS_DURATION = 20.0     # seconds of flicker per cycle
+DEFAULT_BLOCK_HZ = 8.0
+DEFAULT_BLOCK_BRIGHTNESS = 1.0
+DEFAULT_BLOCK_INSTRUCTION_DURATION = 10.0  # seconds, covers dummy scans; 0 = no instruction screen
+DEFAULT_BLOCK_INSTRUCTION_TEXT = (
+    "Just relax and focus on the center of the screen.\n\n"
+    "First there will be a period of acquisitions with no response.\n\n"
+    "Then you will see a flashing checker pattern every now and then.\n\n"
+    "Please don't look away.\n\n"
+    "Thanks.")
+# Instruction screen colors: name -> (background, text)
+INSTRUCTION_COLOR_SCHEMES = {
+    "Blue / Yellow": ((0, 0, 255), (255, 255, 0)),
+    "Black / White": ((0, 0, 0), (255, 255, 255)),
+}
+DEFAULT_BLOCK_INSTRUCTION_COLORS = "Blue / Yellow"
+DEFAULT_BLOCK_ALLOW_MANUAL_START = False   # SPACE on the waiting screen starts the run (bench testing)
+SERIAL_TRIGGER_BAUD = 9600                 # optional serial-port trigger input
 
 # --- Protocol display / stimulus defaults ---
 EXPECTED_DISPLAY_SIZE = (1600, 1200)  # EIZO protocol resolution; checked before every run
@@ -113,3 +139,28 @@ class TonicRunConfig:
         self.display_index = 0
         self.display_mismatch_accepted = False
 
+
+class BlockRunConfig:
+    def __init__(self):
+        self.participant_id = ""
+        self.scanner = ""
+        self.image1_path = ""
+        self.image2_path = ""
+        self.brightness = DEFAULT_BLOCK_BRIGHTNESS
+        self.hz = DEFAULT_BLOCK_HZ
+        self.n_cycles = DEFAULT_BLOCK_CYCLES
+        self.fixation_duration = DEFAULT_BLOCK_FIXATION_DURATION
+        self.stimulus_duration = DEFAULT_BLOCK_STIMULUS_DURATION
+        self.instruction_duration = DEFAULT_BLOCK_INSTRUCTION_DURATION
+        self.instruction_text = DEFAULT_BLOCK_INSTRUCTION_TEXT
+        self.instruction_colors = DEFAULT_BLOCK_INSTRUCTION_COLORS
+        self.trigger_key = DEFAULT_TRIGGER_KEY
+        self.serial_port = ""              # "" = trigger arrives as a keystroke
+        self.allow_manual_start = DEFAULT_BLOCK_ALLOW_MANUAL_START
+        self.log_dir_participant = DEFAULT_LOG_DIR_PARTICIPANT
+        self.display_index = 0
+        self.display_mismatch_accepted = False
+
+    @property
+    def total_duration(self):
+        return self.instruction_duration + self.n_cycles * (self.fixation_duration + self.stimulus_duration)

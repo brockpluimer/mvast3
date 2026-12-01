@@ -7,6 +7,7 @@ import glob
 import math
 import time
 import ctypes
+import threading
 import statistics
 import numpy as np
 import pygame
@@ -15,7 +16,7 @@ from datetime import datetime
 from config import (
     WHITE, BLACK, GREEN, DARK_GREEN, GRAY_COLOR,
     PYGAME_REFERENCE_SCREEN_HEIGHT, EXPECTED_DISPLAY_SIZE,
-    INTERVAL_OVER_FACTOR, INTERVAL_UNDER_FACTOR,
+    INTERVAL_OVER_FACTOR, INTERVAL_UNDER_FACTOR, SERIAL_TRIGGER_BAUD,
 )
 
 # Keep the full-screen window up if focus moves to another screen (SDL
@@ -409,7 +410,8 @@ def get_rating_with_click(screen, title_ignored, scale_type="unpleasantness"):
             if scale.handle_event(ev) == "confirmed": pygame.mouse.set_visible(False); return scale.value
         screen.fill(BLACK); scale.draw(); pygame.display.flip(); clock.tick(60)
 
-def show_fixation(screen, duration, escape_quits=True):
+def draw_fixation(screen):
+    """Draw the white '+' on black and flip. Returns the time after the flip."""
     pygame.mouse.set_visible(False); screen.fill(BLACK)
     pg_sf = max(0.5, min(3.0, screen.get_height() / PYGAME_REFERENCE_SCREEN_HEIGHT))
     font_size = int(72 * pg_sf)
@@ -418,11 +420,54 @@ def show_fixation(screen, duration, escape_quits=True):
     ts = font.render('+', True, WHITE)
     screen.blit(ts, ts.get_rect(center=(screen.get_width()//2, screen.get_height()//2)))
     pygame.display.flip()
+    return time.perf_counter()
+
+def show_fixation(screen, duration, escape_quits=True):
+    draw_fixation(screen)
     start_t = time.perf_counter()
     while time.perf_counter() - start_t < duration:
         if not _poll_events(escape_quits): return False
         time.sleep(0.01)
     return True
+
+def hold_until(t_end, escape_quits=True, trigger_key=None, on_trigger=None):
+    """Keep the current screen up until perf_counter() reaches `t_end` (an
+    absolute time, so consecutive blocks don't accumulate drift). Scanner
+    trigger keystrokes are passed to on_trigger. False if the run was stopped."""
+    while True:
+        now = time.perf_counter()
+        if now >= t_end: return True
+        if not _poll_events(escape_quits, trigger_key, on_trigger): return False
+        remaining = t_end - now
+        if remaining > 0.003: time.sleep(min(remaining - 0.002, 0.005))  # spin the last ~2 ms
+
+def draw_instruction_screen(screen, text, bg_color=BLACK, text_color=WHITE):
+    """Draw large, centered participant instructions on a colored background
+    and flip (shown during dummy scans in a block fMRI run). Blank lines in
+    `text` become vertical gaps; the font shrinks until the text fits. Returns
+    the time after the flip."""
+    pygame.mouse.set_visible(False)
+    w, h = screen.get_size()
+    lines = text.split('\n')
+    font_size = max(42, int(h / 15))
+    while True:
+        try: font = pygame.font.Font(None, font_size)
+        except: font = pygame.font.SysFont("arial", font_size)
+        gap, blank = int(font_size * 0.45), int(font_size * 0.65)
+        rendered = [font.render(l.strip(), True, text_color) if l.strip() else None for l in lines]
+        total_h = sum((r.get_height() + gap) if r else blank for r in rendered)
+        widest = max((r.get_width() for r in rendered if r), default=0)
+        if (total_h <= h * 0.92 and widest <= w * 0.94) or font_size <= 12: break
+        font_size = int(font_size * 0.9)
+    screen.fill(bg_color)
+    y = (h - total_h) // 2
+    for r in rendered:
+        if r:
+            screen.blit(r, r.get_rect(centerx=w // 2, top=y)); y += r.get_height() + gap
+        else:
+            y += blank
+    pygame.display.flip()
+    return time.perf_counter()
 
 def make_fixation_overlay(screen):
     """A '+' surface and its centered rect, for drawing over the stimulus."""
@@ -577,16 +622,85 @@ def wait_for_scanner_trigger(screen, trigger_key):
     """Display a hold screen until the scanner trigger key is received.
     Returns the (wall_clock, perf_counter) time of the trigger, or None if
     the operator aborts with ESC or the window is closed."""
+    start = wait_for_run_start(screen, trigger_key)
+    return start[:2] if start else None
+
+def wait_for_run_start(screen, trigger_key, manual_key=None):
+    """Display a hold screen until the scanner trigger arrives or, when
+    `manual_key` is given, until the operator presses that key (bench testing
+    without a scanner). Returns (wall_clock, perf_counter, source) with source
+    'scanner trigger' or 'manual', or None if aborted with ESC / window close."""
     pygame.mouse.set_visible(False)
     msg = (f"Waiting for scanner...\n\n"
            f"Start the fMRI sequence now.\n\n"
-           f"The run will begin automatically on the scanner trigger ('{trigger_key}').\n\n"
-           f"(Press ESC to abort.)")
+           f"The run will begin automatically on the scanner trigger ('{trigger_key}').\n\n")
+    if manual_key is not None:
+        msg += f"Or press {pygame.key.name(manual_key).upper()} to start manually.\n\n"
+    msg += "(Press ESC to abort.)"
     show_message(screen, msg, wait_for_key=False, escape_quits=False)
     while True:
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT: return None
             if ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE: return None
             if _event_matches_trigger(ev, trigger_key):
-                return datetime.now(), time.perf_counter()
+                return datetime.now(), time.perf_counter(), 'scanner trigger'
+            if manual_key is not None and ev.type == pygame.KEYDOWN and ev.key == manual_key:
+                return datetime.now(), time.perf_counter(), 'manual'
         pygame.time.wait(2)
+
+# --- Serial-port scanner trigger ---
+def list_serial_ports():
+    """Names of the serial ports on this computer, or None if pyserial isn't installed."""
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        return None
+    return sorted(p.device for p in list_ports.comports())
+
+class SerialTrigger:
+    """Reads a serial port in a background thread and turns every byte equal
+    to the trigger character into a trigger keystroke event, so a serial pulse
+    is handled (and logged) exactly like a keyboard one. Needs pyserial.
+    Raises RuntimeError if the port can't be opened."""
+    def __init__(self, port, trigger_key, baud=SERIAL_TRIGGER_BAUD):
+        try:
+            import serial
+        except ImportError as e:
+            raise RuntimeError("A serial trigger port is set but pyserial is not installed "
+                               "(python -m pip install pyserial).") from e
+        self.char = trigger_key.lower()
+        self.key = 0
+        try:
+            self.ser = serial.Serial(port, baudrate=baud, timeout=0.01)
+        except (serial.SerialException, OSError, ValueError) as e:
+            raise RuntimeError(f"Could not open serial port {port}: {e}") from e
+        self.error = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._read, daemon=True)
+
+    def start(self):
+        """Begin reading. Call once the pygame display is open."""
+        try: self.key = pygame.key.key_code(self.char)
+        except (ValueError, pygame.error): self.key = 0
+        try: self.ser.reset_input_buffer()   # drop bytes sent before the run
+        except Exception: pass
+        self._thread.start()
+
+    def _read(self):
+        while not self._stop.is_set():
+            try:
+                data = self.ser.read(1)
+            except Exception as e:
+                self.error = str(e); return
+            if data and data.decode('utf-8', errors='ignore').lower() == self.char:
+                try:
+                    pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=self.key, unicode=self.char,
+                                                         mod=0, scancode=0))
+                except pygame.error:
+                    pass   # display already closed
+
+    def close(self):
+        self._stop.set()
+        if self._thread.is_alive(): self._thread.join(timeout=1.0)
+        try: self.ser.close()
+        except Exception: pass

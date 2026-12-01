@@ -24,6 +24,10 @@ TIMING_COLUMNS = ['Stim_Onset_s', 'Stim_Offset_s', 'Actual_Stimulus_Duration_s',
                   'Median_Interval_ms', 'Min_Interval_ms', 'Max_Interval_ms',
                   'N_Intervals_Over_1p5x', 'N_Intervals_Under_0p5x']
 EXTRA_TRIAL_COLUMNS = ['Focus_Lost_Events']
+# Block fMRI log: one row per screen (instruction / fixation / checkerboard).
+BLOCK_COLUMNS = ['Block_Type', 'Cycle', 'Planned_Onset_s', 'Onset_s', 'Offset_s', 'Actual_Duration_s',
+                 'N_Flips', 'Median_Interval_ms', 'Min_Interval_ms', 'Max_Interval_ms',
+                 'N_Intervals_Over_1p5x', 'N_Intervals_Under_0p5x', 'Focus_Lost_Events']
 
 # --- Helpers ---
 def sha256_file(path):
@@ -62,7 +66,7 @@ def find_existing_runs(log_dir, participant_id):
     """Data files already written for this exact participant ID, newest first.
     Matches the full name pattern so ID "1" doesn't pick up "1_2" or "10"."""
     if not (log_dir and participant_id): return []
-    exact = re.compile(rf"(data|tonic)_P{re.escape(participant_id)}_\d{{8}}_\d{{6}}\.csv")
+    exact = re.compile(rf"(data|tonic|block)_P{re.escape(participant_id)}_\d{{8}}_\d{{6}}\.csv")
     candidates = glob.glob(os.path.join(glob.escape(log_dir), f"*_P{glob.escape(participant_id)}_*.csv"))
     files = [p for p in candidates if exact.fullmatch(os.path.basename(p))]
     return sorted(files, key=os.path.getmtime, reverse=True)
@@ -289,4 +293,87 @@ class TonicDataHandler:
             print(f"Tonic run log saved to: {self.filename}")
         except Exception as e:
             print(f"Error saving tonic log {self.filename}: {e}")
+            if raise_errors: raise
+
+class BlockDataHandler:
+    """Single-file log for a block-design fMRI run: run parameters, then one
+    row per screen (instruction, fixation, checkerboard) with onset/offset in
+    seconds relative to the start signal, then every scanner pulse. The file
+    is written when the start signal arrives (Run_Status=running) and
+    rewritten after every block, so a crash keeps everything shown so far."""
+    def __init__(self, config, display_info=None, display_check=""):
+        self.config = config
+        self.display_info = display_info or {}
+        self.display_check = display_check
+        self.blocks = []
+        os.makedirs(config.log_dir_participant, exist_ok=True)
+        ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+        self.filename = os.path.join(config.log_dir_participant, f"block_P{config.participant_id}_{ts}.csv")
+
+    @property
+    def cycles_completed(self):
+        return sum(1 for b in self.blocks if b['Block_Type'] == 'checkerboard' and b.get('completed'))
+
+    def add_block(self, block_type, cycle, planned_onset, onset, offset, completed=True, flip_stats=None, focus_events=0):
+        """Record one screen. Times are seconds relative to the start signal."""
+        row = {'Block_Type': block_type, 'Cycle': cycle, 'Planned_Onset_s': f"{planned_onset:.3f}",
+               'Onset_s': f"{onset:.4f}", 'Offset_s': f"{offset:.4f}",
+               'Actual_Duration_s': f"{offset - onset:.4f}", 'Focus_Lost_Events': focus_events,
+               'completed': completed}
+        for c in TIMING_COLUMNS[3:]: row[c] = (flip_stats or {}).get(c, "")
+        self.blocks.append(row)
+
+    def save(self, start_wall=None, start_perf=None, start_source="", status="unknown", pulses=None,
+             end_wall=None, raise_errors=False):
+        c, di = self.config, self.display_info
+        pulses = pulses or []
+        def rel(perf): return f"{perf - start_perf:.3f}" if start_perf is not None else ""
+        def wall_at(perf):
+            if start_perf is None or start_wall is None: return ""
+            return _wall(start_wall + timedelta(seconds=perf - start_perf))
+        rows = [
+            ['App_Version', APP_VERSION],
+            ['Run_Type', 'Block_fMRI'],
+            ['Participant_ID', c.participant_id],
+            ['Scanner_Site', c.scanner],
+            ['Image1_File', os.path.basename(c.image1_path)],
+            ['Image2_File', os.path.basename(c.image2_path)],
+            ['Brightness', f"{c.brightness:.2f}"],
+            ['Flicker_Hz', f"{c.hz:.2f}"],
+            ['N_Cycles', c.n_cycles],
+            ['Fixation_Duration_s', f"{c.fixation_duration:.2f}"],
+            ['Stimulus_Duration_s', f"{c.stimulus_duration:.2f}"],
+            ['Instruction_Duration_s', f"{c.instruction_duration:.2f}"],
+            ['Instruction_Colors', c.instruction_colors],
+            ['Instruction_Text', c.instruction_text.replace('\n', ' / ')],
+            ['Planned_Total_Duration_s', f"{c.total_duration:.2f}"],
+            ['Trigger_Key', c.trigger_key],
+            ['Trigger_Serial_Port', c.serial_port],
+            ['Manual_Start_Allowed', 'yes' if c.allow_manual_start else 'no'],
+            ['Start_Source', start_source],
+            ['Start_Wall_Clock', _wall(start_wall)],
+            ['Run_Status', status],
+            ['Cycles_Completed', self.cycles_completed],
+            ['Timestamp_End_Run', _wall(end_wall)],
+            ['Display_Size', _fmt_size(di.get('size'))],
+            ['Display_Refresh_Hz_OS', _fmt_hz(di.get('refresh_hz_os'))],
+            ['Display_Check', self.display_check],
+            ['Display_Index', di.get('display_index', "")],
+            ['Display_Refresh_Hz_Measured', _fmt_hz(di.get('refresh_hz_measured'))],
+            ['Vsync', 'yes' if di.get('vsync') else 'no'],
+            ['Image1_SHA256', sha256_file(c.image1_path)],
+            ['Image2_SHA256', sha256_file(c.image2_path)],
+            [],
+            BLOCK_COLUMNS,
+        ] + [[b[col] for col in BLOCK_COLUMNS] for b in self.blocks] + [
+            [],
+            ['N_Trigger_Pulses_During_Run', len(pulses) if status != "running" else ""],
+            ['Event', 'Wall_Clock', 'Seconds_Relative_To_Start'],
+        ] + [['Scanner_Pulse', wall_at(p), rel(p)] for p in pulses]
+        try:
+            with open(self.filename, 'w', newline='', encoding='utf-8') as f:
+                csv.writer(f).writerows(rows)
+                f.flush(); os.fsync(f.fileno())
+        except Exception as e:
+            print(f"Error saving block log {self.filename}: {e}")
             if raise_errors: raise

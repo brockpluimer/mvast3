@@ -1,22 +1,25 @@
 # -*- coding: utf-8 -*-
-"""M-VAST 3 - experiment run orchestration (standard and tonic fMRI).
+"""M-VAST 3 - experiment run orchestration (standard, tonic fMRI, block fMRI).
 
-Both run functions return a result dict for the post-run summary:
+All run functions return a result dict for the post-run summary:
 status ('completed' / 'aborted' / 'error'), counts, timing QC, the files
 written, and a message describing what stopped the run, if anything."""
 
 import time
 import traceback
+from datetime import datetime
 import pygame
 
+from config import INSTRUCTION_COLOR_SCHEMES, DEFAULT_BLOCK_INSTRUCTION_COLORS
 from data import (
-    ParticipantDataHandler, ParticipantScoreHandler, TonicDataHandler,
+    ParticipantDataHandler, ParticipantScoreHandler, TonicDataHandler, BlockDataHandler,
 )
 from stimulus import (
     open_display, display_check_result, load_checkerboard_images,
     adjust_surface_brightness, build_brightness_cache, make_fixation_overlay,
     show_message, show_fixation, run_flicker, summarize_flips,
     get_rating_with_click, wait_for_scanner_trigger, take_focus_events,
+    wait_for_run_start, hold_until, draw_fixation, draw_instruction_screen, SerialTrigger,
 )
 
 def _new_result(**extra):
@@ -205,5 +208,147 @@ def execute_tonic_run(config):
         result['flip_stats'] = flip_stats
         result['n_pulses'] = len(pulses)
         if flip_stats.get('Stim_Onset_s', "") != "": result['onset_gap_s'] = float(flip_stats['Stim_Onset_s'])
+        result['elapsed_s'] = time.perf_counter() - t_start
+    return result
+
+
+# --- Block fMRI Run Execution Function ---
+def execute_block_run(config):
+    """Run a block-design fMRI task: after the start signal, an instruction
+    screen (during dummy scans), then `n_cycles` of fixation followed by a
+    flickering checkerboard. No button responses are collected.
+
+    Every block boundary sits on a fixed schedule measured from the start
+    signal, so a late frame in one block doesn't shift the ones after it."""
+    result = _new_result(cycles_expected=config.n_cycles, cycles_completed=0, flagged_blocks=[],
+                         onset_gap_s=None, n_pulses=0, start_source="")
+    t_start = time.perf_counter()
+    serial_trigger = None
+    try:
+        if config.serial_port:
+            serial_trigger = SerialTrigger(config.serial_port, config.trigger_key)
+    except RuntimeError as e:
+        result['message'] = str(e)
+        return result
+    try:
+        screen, info = open_display(config.display_index, "M-VAST 3 Block fMRI")
+    except (pygame.error, RuntimeError) as e:
+        if serial_trigger: serial_trigger.close()
+        if pygame.get_init(): pygame.quit()
+        result['message'] = f"Could not open the stimulus display: {e}"
+        return result
+    result['display_info'] = info
+    result['display_check'] = display_check_result(info['size'], config.display_mismatch_accepted)
+
+    data_h = None
+    start_wall = start_perf = None
+    pulses = []
+    key, on_pulse = config.trigger_key, pulses.append
+    def save(status, **kw):
+        data_h.save(start_wall=start_wall, start_perf=start_perf, start_source=result['start_source'],
+                    status=status, pulses=pulses, **kw)
+    try:
+        data_h = BlockDataHandler(config, info, result['display_check'])
+        result['files'].append(data_h.filename)
+        board1, board2 = load_checkerboard_images(*info['size'], config.image1_path, config.image2_path)
+        b1 = adjust_surface_brightness(board1, config.brightness)
+        b2 = adjust_surface_brightness(board2, config.brightness)
+        bg, fg = INSTRUCTION_COLOR_SCHEMES.get(config.instruction_colors,
+                                               INSTRUCTION_COLOR_SCHEMES[DEFAULT_BLOCK_INSTRUCTION_COLORS])
+        if serial_trigger: serial_trigger.start()
+
+        intro = (f"Block M-VAST + fMRI\n\n"
+                 f"Participant {config.participant_id}  |  {config.scanner}\n\n"
+                 f"{config.n_cycles} cycles: {config.fixation_duration:g} s fixation, "
+                 f"then {config.stimulus_duration:g} s flashing checkerboard\n\n"
+                 f"Total run time about {config.total_duration / 60.0:.1f} minutes.\n\n"
+                 f"Operator: press SPACE when ready to arm the scanner trigger...")
+        # Only SPACE continues: a scanner already sending pulses must not
+        # dismiss this screen and use up a volume.
+        if not show_message(screen, intro, continue_keys=(pygame.K_SPACE,)):
+            raise KeyboardInterrupt("Quit: intro")
+
+        start = wait_for_run_start(screen, key, pygame.K_SPACE if config.allow_manual_start else None)
+        if start is None: raise KeyboardInterrupt("Quit: waiting for trigger")
+        start_wall, start_perf, result['start_source'] = start
+        print(f"Start signal ({result['start_source']}) at {start_wall}. Starting block run.")
+        take_focus_events()
+        # The log is written while a static screen is up (right after it is
+        # drawn), never between a start signal or block end and the next draw.
+        saved = [False]
+        def checkpoint():
+            save("running", raise_errors=True); saved[0] = True
+
+        def hold_block(block_type, cycle, planned, onset, t_end):
+            """Hold the screen just drawn until t_end and log it."""
+            if result['onset_gap_s'] is None: result['onset_gap_s'] = onset - start_perf
+            checkpoint()
+            ok = hold_until(t_end, trigger_key=key, on_trigger=on_pulse)
+            focus = take_focus_events(); result['focus_events'] += focus
+            data_h.add_block(block_type, cycle, planned, onset - start_perf, time.perf_counter() - start_perf,
+                             completed=ok, focus_events=focus)
+            if not ok: raise KeyboardInterrupt(f"Quit: {block_type}")
+
+        t0 = start_perf
+        if config.instruction_duration > 0:
+            onset = draw_instruction_screen(screen, config.instruction_text, bg, fg)
+            hold_block('instruction', "", 0.0, onset, t0 + config.instruction_duration)
+        t0 += config.instruction_duration
+        cycle_len = config.fixation_duration + config.stimulus_duration
+
+        for cycle in range(1, config.n_cycles + 1):
+            t_cycle = t0 + (cycle - 1) * cycle_len
+            t_stim = t_cycle + config.fixation_duration
+            if config.fixation_duration > 0:
+                onset = draw_fixation(screen)
+                hold_block('fixation', cycle, t_cycle - start_perf, onset, t_stim)
+            elif not saved[0]:
+                checkpoint()   # no static screen before the first stimulus
+
+            # End on the schedule even if this block started a little late.
+            stim = run_flicker(screen, b1, b2, max(0.0, t_cycle + cycle_len - time.perf_counter()), config.hz,
+                               frame_period=info['frame_period'], trigger_key=key)
+            pulses.extend(stim.pulses)
+            timing = summarize_flips(stim, config.hz, start_perf)
+            if result['onset_gap_s'] is None: result['onset_gap_s'] = stim.flips[0] - start_perf
+            focus = take_focus_events(); result['focus_events'] += focus
+            data_h.add_block('checkerboard', cycle, t_stim - start_perf, stim.flips[0] - start_perf,
+                             stim.offset - start_perf, completed=stim.completed, flip_stats=timing,
+                             focus_events=focus)
+            if timing['N_Intervals_Over_1p5x'] or timing['N_Intervals_Under_0p5x']:
+                result['flagged_blocks'].append({'cycle': cycle, 'max_ms': timing['Max_Interval_ms'],
+                                                 'min_ms': timing['Min_Interval_ms'],
+                                                 'over': timing['N_Intervals_Over_1p5x'],
+                                                 'under': timing['N_Intervals_Under_0p5x']})
+            if not stim.completed: raise KeyboardInterrupt("Quit: checkerboard")
+
+        result['status'] = 'completed'
+        print("\n===== Block Run Complete =====")
+        show_message(screen, "Run complete. Thank you!\nWindow will close shortly.", wait_for_key=False)
+        pygame.time.wait(3000)
+    except KeyboardInterrupt as ki:
+        result['status'] = 'aborted'; result['message'] = str(ki)
+        _show_stop_screen(screen, "Run stopped.", 2000)
+        print(f"\n--- User Terminated ({ki}) ---")
+    except (RuntimeError, OSError, pygame.error) as e:
+        result['status'] = 'error'; result['message'] = str(e)
+        _show_stop_screen(screen, f"Error:\n{e}\nStopped.", 5000)
+        print(f"\n--- Halted (Error): {e} ---")
+    except Exception as e:
+        result['status'] = 'error'; result['message'] = f"{type(e).__name__}: {e}"
+        _show_stop_screen(screen, f"Unexpected error:\n{type(e).__name__}\nStopped.", 5000)
+        print(f"\n--- Unexpected Error: {type(e).__name__}: {e} ---"); traceback.print_exc()
+    finally:
+        print("\n--- Cleaning Up ---")
+        if serial_trigger:
+            if serial_trigger.error and result['status'] != 'error':
+                result['message'] = (result['message'] + " " if result['message'] else "") + \
+                                    f"Serial port read failed during the run: {serial_trigger.error}"
+            serial_trigger.close()
+        if data_h:
+            save(result['status'], end_wall=datetime.now())
+            result['cycles_completed'] = data_h.cycles_completed
+        if pygame.get_init(): pygame.quit(); print("Pygame closed.")
+        result['n_pulses'] = len(pulses)
         result['elapsed_s'] = time.perf_counter() - t_start
     return result

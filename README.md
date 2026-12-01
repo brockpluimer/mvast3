@@ -11,6 +11,19 @@ This repository contains the complete M-VAST 3 platform, including source code, 
 - **Run Experiment** — the standard behavioral paradigm: ramp-up and randomized blocks of flickering checkerboards at varying brightness, each followed by unpleasantness and brightness ratings.
 - **Run Tonic fMRI** — a single continuous, constant-brightness flickering run (default ~6 minutes) with a central fixation cross and **no button responses**, intended to be acquired concurrently with fMRI. The run waits for the scanner trigger keystroke (default `5`) and logs the trigger time and stimulus onset/offset for fMRI alignment. The same tonic run is used on both the outpatient (GE Architect) and inpatient (Siemens Prisma) scanners; connect the presentation computer to the scanner display via HDMI — no E-Prime interface is required.
 
+- **Run Block fMRI** — a block-design fMRI run with **no button responses**: after the scanner trigger, an instruction screen is shown for the dummy scans (default 10 s), then alternating blocks of fixation and flashing checkerboard (default 5 cycles of 20 s + 20 s at 8 Hz, 3 min 30 s in total). Every block boundary is timed from the trigger, and the log has one row per screen with its onset and offset for the fMRI design matrix. The paradigm comes from Eric Ichesco's [mvast-fmri-task](https://github.com/eAi-solutions/mvast-fmri-task) (see Credits).
+
+### What's new in v2.1
+
+- **Block fMRI run mode**, merged from Eric Ichesco's `mvast-fmri-task`: same paradigm and defaults (cycles, block lengths, 8 Hz, instruction text and colors, trigger key `5`, optional serial-port trigger, optional manual start with SPACE). It now runs on the v2 machinery: frame-locked flicker, display picker and 1600×1200 check, pre-flight checks, a per-block timing log with every scanner pulse, `Run_Status`, and the post-run summary.
+- Differences from `mvast-fmri-task` to be aware of:
+  - the operator presses SPACE to arm the trigger first, so a scanner that is already pulsing can't start the run early;
+  - manual start with SPACE is off unless you tick "Allow manual start";
+  - block boundaries follow a fixed schedule from the trigger instead of each block starting when the previous one ends, so small delays don't add up over the run;
+  - a serial port that can't be opened stops the run with an error instead of silently falling back to the keyboard;
+  - the instruction screen is text only (no instruction image option).
+- At a 60 Hz display, 8 Hz is not a whole number of frames per half-cycle (3.75); the window flags this. The flicker then alternates between 3- and 4-frame intervals, averaging 8 Hz. 7.5 Hz gives exactly 4 frames.
+
 ### What's new in v2
 
 - **Run integrity:** every data file ends with `Run_Status` (`completed` / `aborted` / `error`) and `Trials_Completed`. A failed write (e.g. a USB drive dropping) stops the run with `error`. Closing the stimulus window returns to the menu instead of quitting the app.
@@ -29,7 +42,7 @@ This repository contains the complete M-VAST 3 platform, including source code, 
 - **`config.py`** - Constants, paths, and run configuration objects
 - **`data.py`** - CSV data/score logging handlers
 - **`stimulus.py`** - Pygame stimulus presentation, rating scale, and helpers
-- **`runner.py`** - Experiment run orchestration (standard and tonic fMRI)
+- **`runner.py`** - Experiment run orchestration (standard, tonic fMRI and block fMRI)
 - **`gui.py`** - Tkinter GUI windows (main menu, setup generator, run windows)
 - **`gui_widgets.py`** - Shared GUI pieces (display picker, pre-flight checks, run summary, remembered settings)
 - **`mvast3_manual.html`** - Complete user guide (open in any web browser)
@@ -170,9 +183,27 @@ The M-VAST 3 application window should now open!
    python mvast3.py
    ```
 
+### Optional: serial-port scanner trigger
+
+Only the Block fMRI run can take its trigger from a serial port, and only if you set a port in that window. It needs one more package:
+
+```bash
+python -m pip install pyserial
+```
+
+Leave the port empty when the scanner's trigger arrives as a keystroke (the usual case).
+
+## Safety
+
+The task shows bright flashing patterns. In addition to your study protocol and IRB requirements:
+
+- Screen participants for photosensitive epilepsy, any seizure history, migraine and photosensitivity before the task. Flashing stimuli can trigger seizures and migraine.
+- Tell participants they can stop at any time, and watch them throughout. ESC stops any run immediately.
+- Be ready to stop the task and follow your site's emergency procedure if a participant reports an aura, visual disturbance, dizziness, nausea or other symptoms.
+
 ## Running the Tests
 
-The `tests/` folder holds an automated test suite (about 200 tests, ~20 seconds). It runs headless: no window opens.
+The `tests/` folder holds an automated test suite (about 230 tests, ~30 seconds). It runs headless: no window opens.
 
 ```bash
 python -m pip install pytest
@@ -182,7 +213,7 @@ python -m pytest
 It covers:
 - flicker timing, using a simulated clock with injected stalls, vsync on and off, ESC, and scanner pulses;
 - the output files, checked against v1's `data.py` from git so every v1 row and column stays in place;
-- every way a run can end, in both run modes;
+- every way a run can end, in all three run modes, including the block schedule, manual start and the serial trigger (with a stand-in for pyserial);
 - master-CSV validation, the pre-flight checks, and the GUI windows (skipped where no display is available).
 
 For a longer randomized timing run: `MVAST_STRESS_CASES=5000 MVAST_STRESS_SEED=7 python -m pytest tests/test_flicker.py -k stress`.
@@ -271,3 +302,9 @@ SOFTWARE.
 ---
 
 *For detailed usage instructions, open `mvast3_manual.html` in your web browser.*
+
+## Credits
+
+M-VAST 3 is by Brock Pluimer (University of California, Irvine) and Steven Harte (University of Michigan).
+
+The Block fMRI run mode is based on [mvast-fmri-task](https://github.com/eAi-solutions/mvast-fmri-task) by Eric Ichesco (eAi Solutions, MIT License), which was itself adapted from M-VAST 3. Its paradigm, default parameters, instruction text and trigger options were merged into this codebase in v2.1.
